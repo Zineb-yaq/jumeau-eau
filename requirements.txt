@@ -1,0 +1,14 @@
+numpy
+pandas
+scipy
+scikit-learn
+plotly
+requests
+sqlalchemy
+psycopg2-binary
+paho-mqtt
+fastapi
+uvicorn
+streamlit
+pytest
+jupyter
