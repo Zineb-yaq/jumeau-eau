@@ -65,3 +65,15 @@ SELECT
     ROUND(AVG(soil_moisture_0_to_7cm_mean)::numeric, 3) AS sm_surface_avg
 FROM weather_daily
 GROUP BY station_id, EXTRACT(ISOYEAR FROM date), EXTRACT(WEEK FROM date);
+
+-- Mesures des capteurs de parcelle (contrat MQTT : iot/contrat.py).
+-- Créée aussi automatiquement par iot/stockage.py si la base existe déjà.
+CREATE TABLE IF NOT EXISTS sensor_reading (
+    parcelle  VARCHAR(40) NOT NULL,
+    capteur   VARCHAR(40) NOT NULL,   -- sol_<N>cm, compteur ou pluvio
+    time_utc  TIMESTAMP   NOT NULL,
+    valeur    DOUBLE PRECISION NOT NULL,
+    unite     VARCHAR(10) NOT NULL,   -- m3/m3, m3 ou mm
+    batterie  DOUBLE PRECISION,       -- V
+    PRIMARY KEY (parcelle, capteur, time_utc)
+);

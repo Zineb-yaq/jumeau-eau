@@ -24,11 +24,16 @@ WEEK = 7
 
 
 def simulate_season_rest(et0, rain, week_irrigation_mm, crop: Crop, soil: Soil, dr0, day0,
-                         refill_fraction: float = 1.0):
+                         refill_fraction: float = 1.0, daily: bool = False,
+                         anticipate: bool = False):
     """
     Simule de day0 à la fin de saison, pour tous les scénarios d'un coup.
     Semaine 1 : week_irrigation_mm répartis à parts égales sur 7 jours (goutte-à-goutte).
+              None = pas de semaine imposée : la politique de base s'applique dès le jour 1.
     Ensuite   : politique de base, on remplit le sol dès que Dr > refill_fraction × RAW.
+    anticipate: irriguer dès que le déficit + l'ETc du jour − la pluie du jour dépasserait
+                refill_fraction × RAW (la plante n'atteint pas le stress entre deux apports).
+    daily     : ajoute le détail jour par jour (irrigation, stress, pluie, ETc), forme (n, jours).
     """
     n_scen, n_days = et0.shape
     kc = season_slice(kc_curve(crop), day0, n_days)
@@ -43,16 +48,21 @@ def simulate_season_rest(et0, rain, week_irrigation_mm, crop: Crop, soil: Soil, 
 
     # Besoin en eau restant jusqu'à la récolte, pour ne pas laisser d'eau payée dans le sol
     etc_left = np.cumsum((kc * et0)[:, ::-1], axis=1)[:, ::-1]
+    fixed_days = 0 if week_irrigation_mm is None else WEEK
+    if daily:
+        irr_d, stress_d, etc_d = (np.zeros((n_scen, n_days)) for _ in range(3))
 
     for t in range(n_days):
-        if t < WEEK:
+        if t < fixed_days:
             irr = np.full(n_scen, week_irrigation_mm / WEEK)
         else:
             taw = soil.available_water * zr[t]
             raw = adjusted_p(crop.p, kc[t] * et0[:, t]) * taw
             # remplir, mais pas plus que nécessaire pour finir la saison avec Dr ≤ RAW
             refill = np.clip(dr + etc_left[:, t] - raw, 0.0, dr)
-            irr = np.where(dr > refill_fraction * raw, refill, 0.0)
+            level = dr + kc[t] * et0[:, t] - rain[:, t] if anticipate else dr
+            refill = np.clip(dr + etc_left[:, t] - raw, 0.0, dr) if not anticipate else                 np.clip(dr + etc_left[:, t] - raw, 0.0, dr + kc[t] * et0[:, t])
+            irr = np.where(level > refill_fraction * raw, refill, 0.0)
             irr_rest += irr
         res = step(dr, et0[:, t], rain[:, t], irr, kc[t], zr[t], crop, soil)
         dr = res["dr"]
@@ -61,9 +71,14 @@ def simulate_season_rest(et0, rain, week_irrigation_mm, crop: Crop, soil: Soil, 
         if t < WEEK:
             stress_week |= res["stress"]
             stress_days_week += res["stress"]
+        if daily:
+            irr_d[:, t], stress_d[:, t], etc_d[:, t] = irr, res["stress"], res["etc"]
 
-    return {"stress_week": stress_week, "stress_days_week": stress_days_week,
-            "eta_sum": eta_sum, "etc_sum": etc_sum, "irr_rest_mm": irr_rest}
+    out = {"stress_week": stress_week, "stress_days_week": stress_days_week,
+           "eta_sum": eta_sum, "etc_sum": etc_sum, "irr_rest_mm": irr_rest}
+    if daily:
+        out.update(irr_daily_mm=irr_d, stress_daily=stress_d.astype(bool), etc_daily_mm=etc_d)
+    return out
 
 
 def evaluate_week(et0, rain, prices, crop: Crop, econ: Economics, soil: Soil = Soil(),

@@ -59,7 +59,7 @@ def daily_et0_rain(long: pd.DataFrame):
         "n": g["temperature_2m"].count(),
     }).reset_index()
     d = d[d["n"] == 24]                                  # jours complets seulement
-    d["ra"] = extraterrestrial_radiation(LAT, d["date"].dt.dayofyear)
+    d["ra"] = extraterrestrial_radiation(LAT, d["date"].dt.day_of_year)
     d["et0"] = et0_daily(d.tmax, d.tmin, d.ea, d.u2, d.rs, d.ra, ELEV)
     et0 = d.pivot(index="member", columns="date", values="et0").dropna(axis=1)
     rain = d.pivot(index="member", columns="date", values="rain")[et0.columns]
