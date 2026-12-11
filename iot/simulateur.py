@@ -3,12 +3,16 @@ Simulateur de capteurs : une parcelle « réelle » qui s'écarte volontairement
 pour tester toute la chaîne IoT sans matériel.
 
 La vraie parcelle diffère du jumeau sur deux points :
-- elle consomme plus que prévu (ET0 réelle = biais × ET0 Open-Meteo, 1,15 par défaut) ;
+- elle consomme plus que prévu (ET0 réelle ≈ biais × ET0 Open-Meteo, 1,15 par défaut), parce
+  que l'air y est plus sec et plus venté : la station de parcelle le mesure ;
 - l'agriculteur irrigue à sa façon : une dose fixe tous les N jours, pas « au seuil ».
 Le jumeau sans capteur dérive donc ; avec les sondes et le compteur, il se recale.
 
 Messages produits (voir iot/contrat.py) :
-- sol_20cm, sol_50cm : toutes les heures, θ interpolé entre deux fins de journée + bruit ;
+- sol_20cm … sol_140cm (une sonde tous les 20 cm) : toutes les heures, θ interpolé entre deux
+  fins de journée + bruit ;
+- station_vent (m/s à 2 m), station_hr (%) : toutes les heures, avec un cycle jour/nuit autour
+  de la moyenne du jour (vent plus fort l'après-midi, air plus humide la nuit) ;
 - compteur : un message par jour à 6 h locales (0 m³ les jours sans irrigation) ;
 - pluvio   : un message par jour à 23 h locales.
 
@@ -34,12 +38,13 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
-from engine.capteurs import FUSEAU, SURFACES_HA
+from engine.capteurs import FUSEAU, SURFACES_HA, et0_station
 from engine.water_balance import CROPS, Crop, Soil, root_depth_curve, simulate
 from iot.contrat import Mesure, encoder, topic
 
-PROFONDEURS_CM = (20, 50)
+PROFONDEURS_CM = tuple(range(20, 141, 20))     # une sonde tous les 20 cm, jusqu'à 1,40 m
 BATTERIE_V = 3.9
+VENTS = np.linspace(0.3, 8.0, 155)              # vents à 2 m possibles (m/s)
 
 
 def _utc(jour: pd.Timestamp, heure: float) -> pd.Timestamp:
@@ -65,29 +70,57 @@ def semis_saison_en_cours(culture: str, aujourd_hui: pd.Timestamp) -> pd.Timesta
 def completer_meteo(daily: pd.DataFrame, jusqu_au: pd.Timestamp) -> pd.DataFrame:
     """
     Prolonge la météo jusqu'au jour donné (inclus) quand Open-Meteo ne l'a pas encore :
-    ET0 = moyenne des mêmes jours (± 3 jours) des autres années, pluie nulle.
+    ET0 et températures = moyenne des mêmes jours (± 3 jours) des autres années, pluie nulle.
     """
     dernier = daily.date.max()
     if dernier >= jusqu_au:
         return daily
     doy = daily.date.dt.day_of_year.to_numpy()
-    et0 = daily.et0_fao_evapotranspiration.to_numpy()
+    moyennes = [c for c in ("et0_fao_evapotranspiration", "temperature_2m_max", "temperature_2m_min")
+                if c in daily.columns]
     rows = []
     for d in pd.date_range(dernier + pd.Timedelta(days=1), jusqu_au):
         ecart = np.abs(doy - d.day_of_year)
         proche = np.minimum(ecart, 366 - ecart) <= 3
-        rows.append({"date": d, "et0_fao_evapotranspiration": float(np.nanmean(et0[proche])),
-                     "precipitation_sum": 0.0})
+        ligne = {"date": d, "precipitation_sum": 0.0}
+        ligne.update({c: float(np.nanmean(daily[c].to_numpy(dtype=float)[proche])) for c in moyennes})
+        rows.append(ligne)
     return pd.concat([daily, pd.DataFrame(rows)], ignore_index=True)
 
 
+def air_de_la_parcelle(jour: pd.Timestamp, tmax: float, tmin: float, et0_cible: float,
+                       rng: np.random.Generator) -> tuple[float, float, float]:
+    """
+    Humidité et vent moyens du jour qui donnent l'ET0 visée : l'humidité suit la saison
+    (≈ 77 % en janvier, ≈ 47 % en juillet dans le Saïss), le vent est ajusté pour que
+    Penman-Monteith retrouve et0_cible. Retourne (humidité %, vent m/s, ET0 obtenue).
+    """
+    doy = pd.Timestamp(jour).day_of_year
+    hr = float(np.clip(62 + 15 * np.cos(2 * np.pi * (doy - 15) / 365) + rng.normal(0, 6), 20, 95))
+    et0s = np.array([et0_station(jour, tmax, tmin, hr, u) for u in VENTS])
+    i = int(np.argmin(np.abs(et0s - et0_cible)))
+    return hr, float(VENTS[i]), float(et0s[i])
+
+
 def saison_reelle(daily: pd.DataFrame, crop: Crop, soil: Soil, semis: pd.Timestamp, fin: pd.Timestamp,
-                  biais_et0: float = 1.15, dose_mm: float = 25.0, tous_les: int = 5) -> pd.DataFrame:
-    """Vérité terrain jour par jour : date, pluie, irrigation_mm, dr (fin de journée), zr."""
+                  biais_et0: float = 1.15, dose_mm: float = 25.0, tous_les: int = 5,
+                  seed: int = 0) -> pd.DataFrame:
+    """
+    Vérité terrain jour par jour : date, pluie, irrigation_mm, dr (fin de journée), zr, et0, et
+    l'air de la parcelle (hr %, vent m/s). Sans Tmax/Tmin dans daily, pas de station : ET0 réelle
+    = biais × ET0 Open-Meteo, hr et vent vides.
+    """
     passe = daily[(daily.date >= semis) & (daily.date < fin)]
     if len(passe) != (fin - semis).days:
         raise ValueError("météo incomplète sur la période simulée")
-    et0 = passe.et0_fao_evapotranspiration.to_numpy() * biais_et0
+    et0 = passe.et0_fao_evapotranspiration.to_numpy(dtype=float) * biais_et0
+    hr = np.full(len(passe), np.nan)
+    vent = np.full(len(passe), np.nan)
+    if {"temperature_2m_max", "temperature_2m_min"} <= set(passe.columns):
+        rng = np.random.default_rng(seed + 7)
+        for t, (jour, tx, tn) in enumerate(zip(passe.date, passe.temperature_2m_max, passe.temperature_2m_min)):
+            if not np.isnan(tx + tn):
+                hr[t], vent[t], et0[t] = air_de_la_parcelle(pd.Timestamp(jour), tx, tn, et0[t], rng)
     rain = passe.precipitation_sum.to_numpy()
     zr = root_depth_curve(crop)
     rows, dr = [], 0.0
@@ -98,12 +131,31 @@ def saison_reelle(daily: pd.DataFrame, crop: Crop, soil: Soil, semis: pd.Timesta
         r = simulate(et0[t:t + 1], rain[t:t + 1], irr, crop, soil, dr0=dr, day0=t)
         dr = float(r["dr"][0])
         rows.append({"date": pd.Timestamp(passe.date.iloc[t]), "pluie": rain[t], "irrigation_mm": irr,
-                     "dr": dr, "zr": float(zr[min(t, len(zr) - 1)])})
+                     "dr": dr, "zr": float(zr[min(t, len(zr) - 1)]), "et0": float(et0[t]),
+                     "hr": hr[t], "vent": vent[t]})
     return pd.DataFrame(rows)
 
 
 def _theta(soil: Soil, dr: float, zr: float) -> float:
     return soil.theta_fc - dr / (1000.0 * zr)
+
+
+def air_a_l_heure(hr_jour: float, vent_jour: float, heure: float) -> tuple[float, float]:
+    """Cycle jour/nuit autour des moyennes du jour (sa moyenne sur 24 h est la moyenne du jour)."""
+    a = min(15.0, 100.0 - hr_jour, hr_jour)
+    hr = hr_jour + a * np.cos(2 * np.pi * (heure - 5) / 24)            # maximum vers 5 h
+    vent = vent_jour * (1 + 0.5 * np.sin(2 * np.pi * (heure - 9) / 24))  # maximum vers 15 h
+    return float(hr), float(vent)
+
+
+def _station(parcelle: str, ts, hr_jour: float, vent_jour: float, heure: float,
+             rng: np.random.Generator) -> list[Mesure]:
+    if np.isnan(hr_jour) or np.isnan(vent_jour):
+        return []
+    hr, vent = air_a_l_heure(hr_jour, vent_jour, heure)
+    return [Mesure(parcelle, "station_vent", ts, float(max(vent + rng.normal(0, 0.15), 0.0)), "m/s", BATTERIE_V),
+            Mesure(parcelle, "station_hr", ts, float(np.clip(hr + rng.normal(0, 1.5), 0.0, 100.0)), "%",
+                   BATTERIE_V)]
 
 
 def mesures(verite: pd.DataFrame, soil: Soil, parcelle: str = "p1", bruit_theta: float = 0.008,
@@ -122,6 +174,7 @@ def mesures(verite: pd.DataFrame, soil: Soil, parcelle: str = "p1", bruit_theta:
             for p in PROFONDEURS_CM:
                 val = float(np.clip(theta + rng.normal(0, bruit_theta), 0.0, 0.6))
                 out.append(Mesure(parcelle, f"sol_{p}cm", ts, val, "m3/m3", BATTERIE_V))
+            out += _station(parcelle, ts, getattr(v, "hr", np.nan), getattr(v, "vent", np.nan), h + 0.5, rng)
         out.append(Mesure(parcelle, "compteur", _utc(v.date, 6).to_pydatetime(),
                           v.irrigation_mm * 10.0 * surface, "m3", BATTERIE_V))
         out.append(Mesure(parcelle, "pluvio", _utc(v.date, 23).to_pydatetime(), float(v.pluie), "mm", BATTERIE_V))
@@ -150,7 +203,7 @@ class ParcelleTempsReel:
         if jour != self._jour:
             meteo = completer_meteo(self.daily, jour)
             self._verite = saison_reelle(meteo, self.crop, self.soil, self.semis, jour + pd.Timedelta(days=1),
-                                         self.biais)
+                                         self.biais, seed=self.seed)
             self._jour = jour
         return self._verite
 
@@ -171,11 +224,15 @@ class ParcelleTempsReel:
                                                           - _theta(self.soil, dr_hier, auj.zr))
 
     def tick(self, depuis_utc: datetime, now_utc: datetime) -> list[Mesure]:
-        """Mesures à envoyer entre deux passages : sondes à l'instant + compteur/pluvio échus."""
+        """Mesures à envoyer entre deux passages : sondes et station à l'instant + compteur/pluvio échus."""
         theta = self.theta_maintenant(now_utc)
         out = [Mesure(self.parcelle, f"sol_{p}cm", now_utc,
                       float(np.clip(theta + self.rng.normal(0, self.bruit), 0.0, 0.6)), "m3/m3", BATTERIE_V)
                for p in PROFONDEURS_CM]
+        local = heure_locale(now_utc)
+        auj = self.verite(local.normalize()).iloc[-1]
+        out += _station(self.parcelle, now_utc, auj.hr, auj.vent,
+                        (local - local.normalize()) / pd.Timedelta(hours=1), self.rng)
         jours = {heure_locale(depuis_utc).normalize(), heure_locale(now_utc).normalize()}
         for jour in sorted(jours):
             v = self.verite(heure_locale(now_utc).normalize())
@@ -205,8 +262,8 @@ def boucle_temps_reel(parcelle: ParcelleTempsReel, envoyer, intervalle_s: float,
         avant, now = now, maintenant_utc()
         lot = parcelle.tick(avant, now)
         envoyer(lot)
-        sol = ", ".join(f"{m.capteur}={m.valeur:.3f}" for m in lot if m.capteur.startswith("sol"))
-        autres = ", ".join(f"{m.capteur}={m.valeur:g} {m.unite}" for m in lot if not m.capteur.startswith("sol"))
+        sol = ", ".join(f"{m.capteur.removeprefix('sol_')}={m.valeur:.3f}" for m in lot if m.capteur.startswith("sol"))
+        autres = ", ".join(f"{m.capteur}={m.valeur:.1f} {m.unite}" for m in lot if not m.capteur.startswith("sol"))
         print(f"{heure_locale(now):%d/%m %H:%M:%S} (heure locale)  {sol}" + (f"  {autres}" if autres else ""))
         n += 1
 
@@ -286,7 +343,7 @@ def main(argv=None) -> None:
             if not (a.semis and a.fin):
                 ap.error("--semis et --fin sont obligatoires hors --temps-reel")
             verite = saison_reelle(load_daily(), crop, soil, pd.Timestamp(a.semis), pd.Timestamp(a.fin),
-                                   a.biais_et0)
+                                   a.biais_et0, seed=a.seed)
             liste = mesures(verite, soil, a.parcelle, seed=a.seed)
             print(f"{len(liste)} mesures simulées ({len(verite)} jours). Déficit réel en fin de période : "
                   f"{verite.dr.iloc[-1]:.1f} mm, irrigation réelle : {verite.irrigation_mm.sum() * 10:.0f} m³/ha.")

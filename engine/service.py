@@ -34,7 +34,8 @@ def load_observations(parcelle: str, crop, soil: Soil, semis: pd.Timestamp, lund
     obs = observations_journalieres(mesures, crop, soil, semis, parcelle)
     def garder(s: pd.Series) -> pd.Series:      # une série vide n'a pas d'index de dates
         return s if s.empty else s[(s.index >= semis) & (s.index < lundi)]
-    obs.dr_mm, obs.irrigation_mm, obs.pluie_mm = map(garder, (obs.dr_mm, obs.irrigation_mm, obs.pluie_mm))
+    for k in obs.SERIES:
+        setattr(obs, k, garder(getattr(obs, k)))
     return obs
 
 
@@ -45,7 +46,7 @@ def sensor_summary(parcelle, obs, hist: pd.DataFrame, hist_sans: pd.DataFrame | 
     """
     if obs is None or obs.vide or hist.empty:
         return {"parcelle": parcelle, "utilises": False, "jours_humidite": 0, "jours_compteur": 0,
-                "jours_pluvio": 0, "dernier_recalage": None, "comparaison": None}
+                "jours_pluvio": 0, "jours_station": 0, "dernier_recalage": None, "comparaison": None}
     mesure = hist.dropna(subset=["dr_mesure"])
     dernier = None
     if len(mesure):
@@ -63,6 +64,8 @@ def sensor_summary(parcelle, obs, hist: pd.DataFrame, hist_sans: pd.DataFrame | 
             "seuil_stress_mm": arrondi(hist.raw),
             "irrigation_cumul_supposee_m3_ha": arrondi(hist_sans.irrigation_mm.cumsum() * 10),
             "irrigation_cumul_jumeau_m3_ha": arrondi(hist.irrigation_mm.cumsum() * 10),
+            "et0_open_meteo_mm": arrondi(hist_sans.et0),
+            "et0_jumeau_mm": arrondi(hist.et0),
             "ecart_moyen_sans_capteur_mm": (round(float((hist_sans.dr - hist.dr_mesure).abs().mean()), 1)
                                             if len(mesure) else None),
             "ecart_moyen_jumeau_mm": (round(float((hist.dr - hist.dr_mesure).abs().mean()), 1)
@@ -71,6 +74,7 @@ def sensor_summary(parcelle, obs, hist: pd.DataFrame, hist_sans: pd.DataFrame | 
     return {"parcelle": parcelle, "utilises": True, "jours_humidite": int(len(mesure)),
             "jours_compteur": int(hist.irrigation_mesuree.sum()),
             "jours_pluvio": int(hist.date.isin(obs.pluie_mm.index).sum()),
+            "jours_station": int(hist.et0_mesuree.sum()),
             "dernier_recalage": dernier, "comparaison": comparaison}
 
 

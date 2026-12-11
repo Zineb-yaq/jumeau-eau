@@ -6,6 +6,10 @@ Message : {"ts": "2026-11-30T08:00:00Z", "valeur": 0.27, "unite": "m3/m3", "batt
 
 Capteurs reconnus (le nom fixe le type et l'unité attendue) :
     sol_<N>cm  humidité volumique du sol à N cm de profondeur   m3/m3   (0 à 0,6)
+               → une sonde tous les 20 cm (sol_20cm … sol_140cm) sur la parcelle simulée
+    station_vent  station météo de parcelle : vitesse du vent à 2 m   m/s   (0 à 60)
+    station_hr    station météo de parcelle : humidité relative de l'air   %   (0 à 100)
+               → avec Tmax/Tmin, elles donnent l'ET0 de la parcelle (engine/capteurs.py)
     compteur   volume d'irrigation apporté depuis le message précédent   m3   (≥ 0)
                → au moins un message par jour, même à 0 : un jour sans message est un jour
                  inconnu, et le jumeau y garde son irrigation supposée.
@@ -27,7 +31,11 @@ _NOM = re.compile(r"^[a-z0-9_-]{1,40}$")
 _SOL = re.compile(r"^sol_(\d{1,3})cm$")
 
 # capteur → (unité attendue, minimum, maximum)
-_BORNES = {"sol": ("m3/m3", 0.0, 0.6), "compteur": ("m3", 0.0, 10_000.0), "pluvio": ("mm", 0.0, 300.0)}
+_BORNES = {"sol": ("m3/m3", 0.0, 0.6), "compteur": ("m3", 0.0, 10_000.0), "pluvio": ("mm", 0.0, 300.0),
+           "station_vent": ("m/s", 0.0, 60.0), "station_hr": ("%", 0.0, 100.0)}
+CAPTEURS_FIXES = ("compteur", "pluvio", "station_vent", "station_hr")
+# Capteurs qui n'envoient qu'un message par jour (les autres mesurent en continu)
+CAPTEURS_JOURNALIERS = ("compteur", "pluvio")
 
 
 @dataclass(frozen=True)
@@ -45,10 +53,10 @@ def topic(parcelle: str, capteur: str) -> str:
 
 
 def type_capteur(capteur: str) -> str:
-    """'sol', 'compteur' ou 'pluvio'. ValueError si le nom n'est pas reconnu."""
+    """'sol', 'compteur', 'pluvio', 'station_vent' ou 'station_hr'. ValueError si le nom est inconnu."""
     if _SOL.match(capteur):
         return "sol"
-    if capteur in ("compteur", "pluvio"):
+    if capteur in CAPTEURS_FIXES:
         return capteur
     raise ValueError(f"capteur inconnu : {capteur!r}")
 

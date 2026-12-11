@@ -319,30 +319,57 @@ def etat_capteurs(parcelle: str):
         st.caption("Aucune mesure reçue pour cette parcelle.")
         return
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    ordre = {"sol_20cm": 0, "sol_50cm": 1, "compteur": 2, "pluvio": 3}
-    cols = st.columns(len(liste))
-    for col, c in zip(cols, sorted(liste, key=lambda c: ordre.get(c["capteur"], 9))):
-        t = datetime.fromisoformat(c["time_utc"].rstrip("Z"))
-        age = now - t
-        if age < timedelta(minutes=2):
-            depuis = f"il y a {max(int(age.total_seconds()), 0)} s"
-        elif age < timedelta(hours=2):
-            depuis = f"il y a {int(age.total_seconds() // 60)} min"
-        elif age < timedelta(days=2):
-            depuis = f"il y a {int(age.total_seconds() // 3600)} h"
-        else:
-            depuis = f"le {t:%d/%m/%Y}"
-        valeur = (f"{nombre(c['valeur'], 3)} m³/m³" if c["unite"] == "m3/m3"
-                  else f"{nombre(c['valeur'], 1)} {c['unite'].replace('m3', 'm³')}")
-        col.metric(("🟢 " if c["en_ligne"] else "⚪ ") + c["capteur"], valeur, help=f"Dernière mesure {depuis}")
-        col.caption(f"{'en ligne' if c['en_ligne'] else 'hors ligne'} · {depuis}")
+    noms = {"station_vent": "Vent (2 m)", "station_hr": "Humidité de l'air", "compteur": "Compteur d'eau",
+            "pluvio": "Pluviomètre"}
+
+    def rang(c):
+        n = c["capteur"]
+        if n.startswith("sol_"):
+            return (0, int(n[4:-2]))
+        return (1, list(noms).index(n) if n in noms else 9)
+
+    liste = sorted(liste, key=rang)
+    sol = [c for c in liste if c["capteur"].startswith("sol_")]
+    autres = [c for c in liste if not c["capteur"].startswith("sol_")]
+    if sol:
+        st.markdown("**Humidité du sol, une sonde tous les 20 cm**")
+        _cartes(sol, now, lambda n: f"Sonde à {n[4:-2]} cm")
+    if autres:
+        st.markdown("**Station météo, compteur et pluviomètre**")
+        _cartes(autres, now, lambda n: noms.get(n, n))
+
+
+def _cartes(liste, now, nom, par_ligne: int = 4):
+    for i in range(0, len(liste), par_ligne):
+        cols = st.columns(par_ligne)
+        for col, c in zip(cols, liste[i:i + par_ligne]):
+            _carte(col, c, now, nom)
+
+
+def _carte(col, c, now, nom):
+    """Une carte : dernière valeur du capteur, en ligne ou non, ancienneté de la mesure."""
+    t = datetime.fromisoformat(c["time_utc"].rstrip("Z"))
+    age = now - t
+    if age < timedelta(minutes=2):
+        depuis = f"il y a {max(int(age.total_seconds()), 0)} s"
+    elif age < timedelta(hours=2):
+        depuis = f"il y a {int(age.total_seconds() // 60)} min"
+    elif age < timedelta(days=2):
+        depuis = f"il y a {int(age.total_seconds() // 3600)} h"
+    else:
+        depuis = f"le {t:%d/%m/%Y}"
+    valeur = (f"{nombre(c['valeur'], 3)} m³/m³" if c["unite"] == "m3/m3"
+              else f"{nombre(c['valeur'], 1)} {c['unite'].replace('m3', 'm³')}")
+    col.metric(("🟢 " if c["en_ligne"] else "⚪ ") + nom(c["capteur"]), valeur,
+               help=f"{c['capteur']} · dernière mesure {depuis}")
+    col.caption(f"{'en ligne' if c['en_ligne'] else 'hors ligne'} · {depuis}")
 
 
 with tab_iot:
     cap = res["capteurs"]
     st.subheader("Capteurs de la parcelle p1 (simulés), en direct")
     etat_capteurs("p1")
-    st.caption("🟢 en ligne : mesure reçue depuis moins de 3 h (sondes) ou 26 h (compteur et pluviomètre, un message par jour). Pour des capteurs en ligne, lance le simulateur "
+    st.caption("🟢 en ligne : mesure reçue depuis moins de 3 h (sondes, station météo) ou 26 h (compteur et pluviomètre, un message par jour). Pour des capteurs en ligne, lance le simulateur "
                "en temps réel : `python -m iot.simulateur --temps-reel --intervalle 10` (blé dur de la saison "
                "en cours). Les mesures du jour servent à la recommandation du lundi suivant.")
     st.subheader("Ce que les capteurs corrigent dans le jumeau")
@@ -360,9 +387,11 @@ with tab_iot:
                         f"--fin {res['lundi']} --direct", language="powershell")
     else:
         cmp_ = cap["comparaison"]
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Jours avec sondes d'humidité", cap["jours_humidite"])
-        c2.metric("Jours avec compteur d'eau", cap["jours_compteur"])
+        c0, c1, c2 = st.columns(3)
+        c0.metric("Jours avec sondes d'humidité", cap["jours_humidite"])
+        c1.metric("Jours avec compteur d'eau", cap["jours_compteur"])
+        c2.metric("Jours avec station météo (ET0 mesurée)", cap.get("jours_station", 0))
+        c3, c4 = st.columns(2)
         if cmp_ and cmp_["ecart_moyen_sans_capteur_mm"] is not None:
             c3.metric("Écart aux sondes, modèle seul", f"{nombre(cmp_['ecart_moyen_sans_capteur_mm'], 1)} mm")
             c4.metric("Écart aux sondes, jumeau recalé", f"{nombre(cmp_['ecart_moyen_jumeau_mm'], 1)} mm",
@@ -399,6 +428,23 @@ with tab_iot:
                               legend=dict(orientation="h", y=-0.1))
             st.plotly_chart(fig, width="stretch")
 
+            if cap.get("jours_station") and "et0_jumeau_mm" in cmp_:
+                fe = go.Figure()
+                fe.add_trace(go.Scatter(x=c.dates, y=c.et0_open_meteo_mm, mode="lines",
+                                        line=dict(color=GREY, width=2, dash="dot"), name="ET0 Open-Meteo"))
+                fe.add_trace(go.Scatter(x=c.dates, y=c.et0_jumeau_mm, mode="lines",
+                                        line=dict(color=TEAL, width=3), name="ET0 de la parcelle (station)"))
+                fe.update_yaxes(title_text="mm/j")
+                fe.update_xaxes(tickformat="%d/%m")
+                fe.update_layout(height=300, margin=dict(l=10, r=10, t=40, b=10),
+                                 title="Évapotranspiration de référence : vent et humidité mesurés sur la parcelle",
+                                 legend=dict(orientation="h", y=-0.2))
+                st.plotly_chart(fe, width="stretch")
+                tot_om, tot_st = c.et0_open_meteo_mm.sum(), c.et0_jumeau_mm.sum()
+                synthese(f"Avec le vent et l'humidité de la station, l'ET0 de la saison passe de "
+                         f"{nombre(tot_om)} mm (Open-Meteo) à {nombre(tot_st)} mm "
+                         f"({'+' if tot_st >= tot_om else ''}{nombre(100 * (tot_st / tot_om - 1))} %).")
+
             d = cap["dernier_recalage"]
             texte = ""
             if d:
@@ -411,7 +457,7 @@ with tab_iot:
                       f"{nombre(c.irrigation_cumul_supposee_m3_ha.iloc[-1])} m³/ha supposés sans capteur.")
             synthese(texte)
         st.caption("Capteurs simulés (iot/simulateur.py) : la parcelle simulée consomme 15 % de plus que le "
-                   "modèle et l'agriculteur irrigue à dose fixe tous les 5 jours. Les mesures passent par MQTT "
+                   "modèle (air plus sec et plus venté, mesuré par la station) et l'agriculteur irrigue à dose fixe tous les 5 jours. Les mesures passent par MQTT "
                    "comme celles de vrais capteurs. Ce ne sont pas des mesures de terrain.")
 
 st.warning(res["avertissement"], icon="⚠️")

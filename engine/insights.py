@@ -38,31 +38,41 @@ def season_history(daily: pd.DataFrame, crop: Crop, soil: Soil,
 
     obs (engine.capteurs.Observations, facultatif), pour chaque jour où il y a une mesure :
     - pluviomètre : remplace la pluie Open-Meteo ;
+    - station     : vent et humidité mesurés → ET0 de la parcelle à la place de l'ET0 Open-Meteo
+                    (il faut aussi Tmax/Tmin dans daily) ;
     - compteur    : irrigation réellement apportée, à la place de l'irrigation supposée ;
     - sondes      : recale Dr en fin de journée : Dr ← Dr_modèle + GAIN × (Dr_mesuré − Dr_modèle).
 
     Une ligne par jour : date, pluie, ET0, ETc, ETa, irrigation (mm), déficit Dr, RAW,
     réserve avant stress (RAW − Dr), stress, Dr du modèle avant recalage, Dr mesuré (NaN sans
-    mesure) et irrigation_mesuree.
+    mesure), irrigation_mesuree et et0_mesuree.
     Lève ValueError si la météo observée est incomplète.
     """
-    from engine.capteurs import GAIN_RECALAGE
+    from engine.capteurs import GAIN_RECALAGE, et0_station
 
     passe = daily[(daily.date >= semis) & (daily.date < lundi)]
     if len(passe) != (lundi - semis).days:
         raise ValueError("météo incomplète")
-    et0 = passe.et0_fao_evapotranspiration.to_numpy()
+    et0 = passe.et0_fao_evapotranspiration.to_numpy(dtype=float, copy=True)
     rain = passe.precipitation_sum.to_numpy()
     dates = pd.to_datetime(passe.date).to_numpy()
+    temperatures = {"temperature_2m_max", "temperature_2m_min"} <= set(passe.columns)
+    tmax = passe.temperature_2m_max.to_numpy(dtype=float) if temperatures else None
+    tmin = passe.temperature_2m_min.to_numpy(dtype=float) if temperatures else None
     rows, dr = [], 0.0
     for t in range(len(passe)):
         jour = pd.Timestamp(dates[t])
         pluie = rain[t]
         irr_mes = dr_mes = None
+        et0_mes = False
         if obs is not None:
             pluie = float(obs.pluie_mm.get(jour, pluie))
             irr_mes = obs.irrigation_mm.get(jour)
             dr_mes = obs.dr_mm.get(jour)
+            station = obs.station(jour)
+            if station is not None and temperatures and not np.isnan(tmax[t] + tmin[t]):
+                et0[t] = et0_station(jour, tmax[t], tmin[t], station[1], station[0])
+                et0_mes = True
         pluie_t = np.array([pluie])
 
         if irr_mes is not None:
@@ -81,9 +91,9 @@ def season_history(daily: pd.DataFrame, crop: Crop, soil: Soil,
                      "eta": float(r["eta"][0]), "irrigation_mm": irr, "dr": dr,
                      "raw": raw, "stress": dr > raw, "dr_modele": dr_modele,
                      "dr_mesure": np.nan if dr_mes is None else float(dr_mes),
-                     "irrigation_mesuree": irr_mes is not None})
+                     "irrigation_mesuree": irr_mes is not None, "et0_mesuree": et0_mes})
     h = pd.DataFrame(rows, columns=["et0", "pluie", "etc", "eta", "irrigation_mm", "dr", "raw", "stress",
-                                    "dr_modele", "dr_mesure", "irrigation_mesuree"])
+                                    "dr_modele", "dr_mesure", "irrigation_mesuree", "et0_mesuree"])
     h.insert(0, "date", passe.date.to_numpy())
     h["reserve_mm"] = h["raw"] - h["dr"]
     return h

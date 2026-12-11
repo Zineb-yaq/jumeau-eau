@@ -9,6 +9,12 @@ La valeur retenue pour un jour est la médiane des 3 dernières mesures de la jo
 
 Compteur : somme des volumes de la journée, convertie en mm sur la surface de la parcelle.
 Pluviomètre : somme de la journée (mm).
+
+Station météo de parcelle (vent à 2 m, humidité relative de l'air) : moyennes de la journée
+locale, retenues si au moins 18 heures différentes ont été mesurées. Les jours où le vent et
+l'humidité sont mesurés tous les deux, l'ET0 de la parcelle est recalculée (FAO-56 Penman-Monteith)
+avec Tmax/Tmin d'Open-Meteo, ea tirée de l'humidité moyenne (éq. 19) et un rayonnement estimé par
+l'écart de température (Hargreaves, éq. 50), faute de pyranomètre.
 """
 from __future__ import annotations
 
@@ -17,9 +23,13 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from engine.et0 import et0_daily, extraterrestrial_radiation, sat_vapour_pressure
 from engine.water_balance import Crop, Soil, root_depth_curve, season_slice
 
 FUSEAU = "Africa/Casablanca"
+LATITUDE, ALTITUDE_M = 33.8935, 550.0          # Meknès (plaine du Saïss)
+K_RS = 0.16                                     # Hargreaves, site continental (FAO-56 éq. 50)
+HEURES_MIN_STATION = 18                         # heures mesurées pour qu'une moyenne journalière compte
 
 # Surface irriguée de chaque parcelle équipée (ha), pour convertir les m³ du compteur en mm.
 SURFACES_HA: dict[str, float] = {"p1": 1.0}
@@ -34,10 +44,28 @@ class Observations:
     dr_mm: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
     irrigation_mm: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
     pluie_mm: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    vent_ms: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))   # moyenne du jour, à 2 m
+    hr_pct: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))    # moyenne du jour
+
+    SERIES = ("dr_mm", "irrigation_mm", "pluie_mm", "vent_ms", "hr_pct")
 
     @property
     def vide(self) -> bool:
-        return self.dr_mm.empty and self.irrigation_mm.empty and self.pluie_mm.empty
+        return all(getattr(self, k).empty for k in self.SERIES)
+
+    def station(self, jour: pd.Timestamp) -> tuple[float, float] | None:
+        """(vent m/s, humidité %) du jour si la station a mesuré les deux, sinon None."""
+        u2, hr = self.vent_ms.get(jour), self.hr_pct.get(jour)
+        return None if u2 is None or hr is None else (float(u2), float(hr))
+
+
+def et0_station(jour: pd.Timestamp, tmax: float, tmin: float, hr_pct: float, u2: float) -> float:
+    """ET0 (mm/j) de la parcelle : Penman-Monteith avec le vent et l'humidité mesurés."""
+    ra = extraterrestrial_radiation(LATITUDE, pd.Timestamp(jour).day_of_year)
+    rs = K_RS * np.sqrt(max(tmax - tmin, 0.0)) * ra
+    es = (sat_vapour_pressure(tmax) + sat_vapour_pressure(tmin)) / 2
+    ea = hr_pct / 100.0 * es
+    return float(et0_daily(tmax, tmin, ea, u2, rs, ra, ALTITUDE_M))
 
 
 def couches(profondeurs_cm: list[int], zr_m: float) -> list[float]:
@@ -61,6 +89,10 @@ def deficit_mesure(thetas: dict[int, float], zr_m: float, soil: Soil) -> float:
 
 def _date_locale(t_utc: pd.Series) -> pd.Series:
     return t_utc.dt.tz_localize("UTC").dt.tz_convert(FUSEAU).dt.tz_localize(None).dt.normalize()
+
+
+def _heure_locale(t_utc: pd.Series) -> pd.Series:
+    return t_utc.dt.tz_localize("UTC").dt.tz_convert(FUSEAU).dt.hour
 
 
 def observations_journalieres(mesures: pd.DataFrame, crop: Crop, soil: Soil,
@@ -98,4 +130,12 @@ def observations_journalieres(mesures: pd.DataFrame, crop: Crop, soil: Soil,
     pluvio = m[m.type == "pluvio"]
     if not pluvio.empty:
         obs.pluie_mm = pluvio.groupby("date").valeur.sum()
+
+    for type_, attr in (("station_vent", "vent_ms"), ("station_hr", "hr_pct")):
+        st = m[m.type == type_]
+        if st.empty:
+            continue
+        heure = _heure_locale(pd.to_datetime(st["time_utc"]))
+        par_jour = st.assign(heure=heure).groupby("date").agg(moy=("valeur", "mean"), n=("heure", "nunique"))
+        setattr(obs, attr, par_jour.moy[par_jour.n >= HEURES_MIN_STATION].astype(float))
     return obs

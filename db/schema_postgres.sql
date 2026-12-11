@@ -70,7 +70,7 @@ GROUP BY station_id, EXTRACT(ISOYEAR FROM date), EXTRACT(WEEK FROM date);
 -- Créée aussi automatiquement par iot/stockage.py si la base existe déjà.
 CREATE TABLE IF NOT EXISTS sensor_reading (
     parcelle  VARCHAR(40) NOT NULL,
-    capteur   VARCHAR(40) NOT NULL,   -- sol_<N>cm, compteur ou pluvio
+    capteur   VARCHAR(40) NOT NULL,   -- sol_<N>cm, compteur, pluvio, station_vent, station_hr
     time_utc  TIMESTAMP   NOT NULL,
     valeur    DOUBLE PRECISION NOT NULL,
     unite     VARCHAR(10) NOT NULL,   -- m3/m3, m3 ou mm

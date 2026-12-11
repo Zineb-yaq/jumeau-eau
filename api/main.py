@@ -65,15 +65,16 @@ def recommandation(req: RecommendationRequest):
 
 
 @app.get("/capteurs/{parcelle}")
-def capteurs(parcelle: str, hors_ligne_apres_h: float = Query(3.0, gt=0, description="Sondes de sol")):
+def capteurs(parcelle: str, hors_ligne_apres_h: float = Query(3.0, gt=0, description="Sondes et station")):
     """
     Dernière mesure de chaque capteur de la parcelle, et ceux qui ne répondent plus.
-    Sondes de sol : hors ligne après hors_ligne_apres_h sans mesure. Compteur et pluviomètre,
-    qui n'envoient qu'un message par jour : hors ligne après 26 h.
+    Sondes de sol et station météo : hors ligne après hors_ligne_apres_h sans mesure. Compteur et
+    pluviomètre, qui n'envoient qu'un message par jour : hors ligne après 26 h.
     """
     from datetime import datetime, timezone
 
     from engine.capteurs import SURFACES_HA
+    from iot.contrat import CAPTEURS_JOURNALIERS
     from iot.stockage import dernieres
     if parcelle not in SURFACES_HA:
         raise HTTPException(404, f"Parcelle inconnue : {parcelle}")
@@ -83,5 +84,5 @@ def capteurs(parcelle: str, hors_ligne_apres_h: float = Query(3.0, gt=0, descrip
         {"capteur": r.capteur, "time_utc": r.time_utc.isoformat() + "Z", "valeur": r.valeur, "unite": r.unite,
          "batterie": None if r.batterie != r.batterie else r.batterie,
          "en_ligne": (now - r.time_utc.to_pydatetime()).total_seconds()
-                     < (hors_ligne_apres_h if r.capteur.startswith("sol_") else 26.0) * 3600}
+                     < (26.0 if r.capteur in CAPTEURS_JOURNALIERS else hors_ligne_apres_h) * 3600}
         for r in d.itertuples()]}

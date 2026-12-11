@@ -196,7 +196,8 @@ def test_recommandation_avec_capteurs():
 
 
 # --------------------------------------------------------------------------- temps réel
-from iot.simulateur import ParcelleTempsReel, completer_meteo, heure_locale, semis_saison_en_cours
+from iot.simulateur import (PROFONDEURS_CM, ParcelleTempsReel, completer_meteo, heure_locale,
+                            semis_saison_en_cours)
 
 BLE = CROPS["ble_dur"]
 
@@ -234,11 +235,12 @@ def test_tick_mesure_maintenant_et_evenements_echus():
     from iot.simulateur import _utc
     h23 = _utc(pd.Timestamp("2026-11-30"), 23).to_pydatetime()          # 23 h locales, quel que soit le décalage
     avant, apres = h23 - pd.Timedelta(minutes=5), h23 + pd.Timedelta(minutes=5)
+    sondes = {f"sol_{p}cm" for p in PROFONDEURS_CM}
     lot = p.tick(avant, apres)
-    assert {m.capteur for m in lot} == {"sol_20cm", "sol_50cm", "pluvio"}
+    assert {m.capteur for m in lot} == sondes | {"pluvio"}
     assert all(m.time_utc <= apres for m in lot)
     lot = p.tick(datetime(2026, 11, 30, 10, 0), datetime(2026, 11, 30, 10, 0, 10))
-    assert {m.capteur for m in lot} == {"sol_20cm", "sol_50cm"}
+    assert {m.capteur for m in lot} == sondes
 
 
 def test_theta_continu_entre_le_rattrapage_et_le_direct():
@@ -257,3 +259,65 @@ def test_recommandation_du_jour_avec_capteurs_temps_reel():
     obs.dr_mm, obs.irrigation_mm, obs.pluie_mm = (s[s.index < lundi] for s in (obs.dr_mm, obs.irrigation_mm, obs.pluie_mm))
     r = weekly_recommendation("ble_dur", semis, lundi, n_scenarios=200, daily=daily, parcelle="p1", obs=obs)
     assert r["capteurs"]["utilises"] and r["capteurs"]["jours_humidite"] == 15
+
+
+# --------------------------------------------------------------------------- sondes tous les 20 cm, station météo
+from engine.capteurs import et0_station
+from iot.simulateur import air_a_l_heure
+
+
+def _daily_temp(et0=6.0, **kw):
+    d = _daily(et0, **kw)
+    doy = d.date.dt.day_of_year.to_numpy()
+    d["temperature_2m_max"] = 24 + 10 * np.cos(2 * np.pi * (doy - 200) / 365)
+    d["temperature_2m_min"] = d["temperature_2m_max"] - 15
+    return d
+
+
+def test_sondes_tous_les_20_cm():
+    assert PROFONDEURS_CM == (20, 40, 60, 80, 100, 120, 140)
+    assert sum(couches(list(PROFONDEURS_CM), 1.5)) == pytest.approx(1.5)
+    assert couches(list(PROFONDEURS_CM), 0.5) == pytest.approx([0.3, 0.2, 0, 0, 0, 0, 0])
+
+
+@pytest.mark.parametrize("capteur, valeur, unite", [("station_vent", 3.2, "m/s"), ("station_hr", 55.0, "%")])
+def test_station_dans_le_contrat(capteur, valeur, unite):
+    m = _mesure(capteur=capteur, valeur=valeur, unite=unite)
+    assert decoder(topic("p1", capteur), encoder(m)) == m
+    with pytest.raises(ValueError):
+        decoder(topic("p1", capteur), encoder(_mesure(capteur=capteur, valeur=150.0, unite=unite)))
+
+
+def test_et0_station_suit_le_vent_et_l_air_sec():
+    j = pd.Timestamp("2022-07-01")
+    base = et0_station(j, 34, 16, 50, 2.0)
+    assert 5 < base < 9
+    assert et0_station(j, 34, 16, 30, 2.0) > base                     # air plus sec
+    assert et0_station(j, 34, 16, 50, 4.0) > base                     # plus de vent
+
+
+def test_cycle_jour_nuit_garde_la_moyenne():
+    hr, vent = zip(*(air_a_l_heure(60.0, 3.0, h + 0.5) for h in range(24)))
+    assert np.mean(hr) == pytest.approx(60.0) and np.mean(vent) == pytest.approx(3.0)
+    assert np.argmax(hr) < 8 and 12 <= np.argmax(vent) <= 17
+
+
+def test_station_journee_incomplete_ignoree():
+    t = pd.date_range("2022-07-01 00:30", periods=10, freq="h")      # 10 h mesurées seulement
+    df = pd.DataFrame({"capteur": "station_vent", "time_utc": t, "valeur": 2.0})
+    assert observations_journalieres(df, TOMATE, SOL, SEMIS, "p1").vent_ms.empty
+
+
+def test_station_corrige_l_et0():
+    daily = _daily_temp(et0=5.0)
+    verite = saison_reelle(daily, TOMATE, SOL, SEMIS, LUNDI, biais_et0=1.3)
+    assert verite.hr.notna().all() and verite.vent.notna().all()
+    df = pd.DataFrame([vars(m) for m in mesures(verite, SOL, seed=1)])
+    assert {"station_vent", "station_hr"} <= set(df.capteur)
+    obs = observations_journalieres(df, TOMATE, SOL, SEMIS, "p1")
+    seule = Observations(vent_ms=obs.vent_ms, hr_pct=obs.hr_pct)  # la station sans les sondes ni le compteur
+    sans = season_history(daily, TOMATE, SOL, SEMIS, LUNDI)
+    avec = season_history(daily, TOMATE, SOL, SEMIS, LUNDI, seule)
+    vrai = verite.et0.to_numpy()
+    assert avec.et0_mesuree.all() and not sans.et0_mesuree.any()
+    assert np.abs(avec.et0 - vrai).mean() < 0.3 < np.abs(sans.et0 - vrai).mean()
